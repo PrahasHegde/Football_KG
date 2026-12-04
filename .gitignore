@@ -1,6 +1,5 @@
 data/
 neo4j_import/
-*.gpickle
 __pycache__/
 .venv/
 .env
