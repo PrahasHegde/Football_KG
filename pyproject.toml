@@ -1,0 +1,22 @@
+# Deployment metadata for Vercel (see DEPLOY.md). Local development still uses requirements*.txt.
+[project]
+name = "football-kg"
+version = "1.0.0"
+description = "Knowledge graph of international men's football results, with an AI agent"
+requires-python = ">=3.10"
+dependencies = [
+    "duckdb>=1.1",
+    "numpy>=1.26",
+    "fastapi>=0.110",
+    "groq>=0.30",
+    "python-dotenv>=1.0",
+    # build step only (server/build_db.py); never imported by the running app
+    "pandas>=2.0",
+    "networkx>=3.0",
+]
+
+[tool.vercel]
+entrypoint = "server.main:app"
+
+[tool.vercel.scripts]
+build = "python scripts/vercel_build.py"

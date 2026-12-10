@@ -169,6 +169,7 @@ export type AgentEvent =
   | { type: "tool_result"; id: string; ok: boolean; summary: string; result?: SqlResult | null }
   | { type: "graph"; nodes: GNode[]; edges: GEdge[]; caption: string; focus?: string | null; path?: string[] }
   | { type: "done"; usage: Record<string, number> }
+  | { type: "history"; messages: unknown[] }
   | { type: "error"; message: string };
 
 export interface Confederation {

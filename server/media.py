@@ -22,12 +22,37 @@ import urllib.parse
 import urllib.request
 import itertools
 import queue
+import shutil
+import tempfile
 from pathlib import Path
 from typing import Any
 
 ROOT = Path(__file__).resolve().parent.parent
-CACHE_DB = ROOT / "app_data" / "media.sqlite"
-IMG_DIR = ROOT / "app_data" / "img"
+
+
+def _cache_dir() -> Path:
+    """app_data/ normally; the temp dir where the app's own folder is read-only (Vercel and other serverless
+    hosts), so the cache there only lives as long as the instance. FKG_CACHE_DIR overrides both."""
+    if os.getenv("FKG_CACHE_DIR"):
+        return Path(os.environ["FKG_CACHE_DIR"])
+    d = ROOT / "app_data"
+    try:
+        d.mkdir(exist_ok=True)
+        probe = d / f".write-test-{os.getpid()}"
+        probe.touch()
+        probe.unlink()
+        return d
+    except OSError:
+        return Path(tempfile.gettempdir()) / "football-kg"
+
+
+CACHE_DIR = _cache_dir()
+CACHE_DB = CACHE_DIR / "media.sqlite"
+IMG_DIR = CACHE_DIR / "img"
+# Committed snapshot of the cache (URLs and metadata only, no image files): a fresh deploy starts from it instead
+# of re-resolving ~1,300 flags/crests/logos at the anonymous 10 req/min rate, which takes hours and is repeated
+# every time a host with an ephemeral disk (Render, Spaces) restarts. Refresh: python scripts/snapshot_media.py
+SEED_DB = ROOT / "deploy" / "media_seed.sqlite"
 
 # Wikimedia asks automated clients for a descriptive User-Agent.
 # Wikimedia rate limits (2026): requests whose User-Agent carries no contact info (an email or a URL)
@@ -118,6 +143,8 @@ class Media:
         """teams: [{"id": "T:brazil", "name": "Brazil"}, ...] from the Store."""
         CACHE_DB.parent.mkdir(parents=True, exist_ok=True)
         IMG_DIR.mkdir(parents=True, exist_ok=True)
+        if not CACHE_DB.exists() and SEED_DB.exists():
+            shutil.copyfile(SEED_DB, CACHE_DB)
         self._db = sqlite3.connect(CACHE_DB, check_same_thread=False)
         self._db.execute("CREATE TABLE IF NOT EXISTS media (id TEXT PRIMARY KEY, data TEXT, fetched REAL)")
         self._lock = threading.Lock()

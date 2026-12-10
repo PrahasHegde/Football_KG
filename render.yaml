@@ -1,0 +1,16 @@
+# Render Blueprint (Dashboard -> New -> Blueprint, pick this repo). Builds the Dockerfile, so the UI and the
+# DuckDB are built once per deploy instead of on every start.
+# The free plan has 0.1 CPU and sleeps after 15 min idle (~1 min to wake); "starter" (0.5 CPU, always on)
+# is the smallest plan that feels responsive. GROQ_API_KEY is set in the dashboard, never committed.
+services:
+  - type: web
+    name: football-kg
+    runtime: docker
+    plan: free
+    healthCheckPath: /api/meta
+    autoDeploy: true
+    envVars:
+      - key: GROQ_API_KEY
+        sync: false
+      - key: GROQ_MODEL
+        value: openai/gpt-oss-120b

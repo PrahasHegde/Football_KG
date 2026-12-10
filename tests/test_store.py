@@ -134,12 +134,12 @@ def test_quiz_round(store, level):
     assert store.quiz_guess(q["token"], "P:nobody@nowhere") == {"correct": False}
     revealed = store.quiz_guess(q["token"], None, reveal=True)
     assert revealed["answer"]["id"].startswith("P:")
-    assert store.quiz_guess(q["token"], revealed["answer"]["id"]) is None  # finished quizzes are gone
+    assert store.quiz_guess(q["token"], revealed["answer"]["id"]) == {"correct": True, "answer": revealed["answer"]}
 
 
 def test_quiz_correct_guess(store):
     q = store.quiz_new("easy")
-    answer = store._quizzes[q["token"]]
+    answer = store._open_quiz(q["token"])
     r = store.quiz_guess(q["token"], answer)
     assert r["correct"] and r["answer"]["id"] == answer
     # the answer never leaks into the clues by id
@@ -180,3 +180,27 @@ def test_run_sql_cannot_read_files(store, sql):
 def test_database_is_read_only(store):
     with pytest.raises(Exception):
         store.q("CREATE TABLE hacked AS SELECT 1")
+
+
+def test_quiz_token_works_on_any_instance_and_hides_the_answer(store, monkeypatch):
+    """Serverless: the guess may reach another instance; the token alone must be enough, and unreadable."""
+    from server.store import Store
+    monkeypatch.setenv("FKG_SECRET", "test-secret")
+    a, b = Store.__new__(Store), Store.__new__(Store)
+    a.con = b.con = store.con
+    q = a.quiz_new("easy")
+    answer = a.quiz_guess(q["token"], None, reveal=True)["answer"]["id"]
+    assert b.quiz_guess(q["token"], answer)["correct"] is True
+    assert answer.split("@")[0][2:] not in q["token"] and len(q["token"]) <= 40
+    assert b.quiz_guess("not-a-token", answer) is None
+    monkeypatch.setenv("FKG_SECRET", "other-secret")
+    c = Store.__new__(Store)
+    c.con = store.con
+    assert c.quiz_guess(q["token"], answer) is None   # other key: rejected
+
+
+def test_home_views_are_deterministic(store):
+    """They are cached per instance and by the CDN: every instance must produce the same layout."""
+    import json
+    for view in (store.pipeline, store.overview, store.club_universe):
+        assert json.dumps(view(), sort_keys=True) == json.dumps(view(), sort_keys=True), view.__name__

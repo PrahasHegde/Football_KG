@@ -21,6 +21,25 @@ https://github.com/martj42/international_results.
 - When adding a feature, add tests (see DEVELOPER_GUIDE §11½). New edge types/labels must be added to
   `SCHEMA`/`ID_PATTERN` in tests/test_graph.py; source-data faults go in the known lists in tests/test_db.py.
 - `FKG_OFFLINE=1` disables every Wikimedia call (tests/CI set it).
+- Deploy (DEPLOY.md): **Vercel** is primary: `pyproject.toml` (`[tool.vercel] entrypoint = "server.main:app"`,
+  build = `scripts/vercel_build.py`: vite build -> `public/` (CDN) + build the DuckDB), `vercel.json` (maxDuration
+  300, `excludeFiles` keeps build inputs out of the function), `.vercelignore`. Also `Dockerfile` + `render.yaml`
+  (Render free) and Cloud Run. The DB is always built at build time (peaks ~630 MB RAM), never at startup;
+  `needs_rebuild` is False when the gpickle isn't shipped. Fresh instances start from `deploy/media_seed.sqlite`
+  (committed snapshot of the media cache: metadata/URLs only, no images; refresh: `python scripts/snapshot_media.py`).
+- Serverless rules (Vercel runs many short-lived, frozen-between-requests instances): no state in process memory
+  that a later request needs. Quiz tokens are encrypted + MAC'd (`Store._seal_quiz`, key from `FKG_SECRET`, else
+  `GROQ_API_KEY`, else per process); chat history round-trips via the `history` SSE event and `ChatRequest.history`
+  (`agent.clean_history` validates it). The media cache falls back to the temp dir when app_data/ isn't writable
+  (`media._cache_dir`, override `FKG_CACHE_DIR`). `SERVERLESS` (env `VERCEL`) turns off the start-up pre-warm and
+  player-photo warm-up. Views cached by the CDN must be deterministic (tie-broken ORDER BY, sorted output).
+- Server speed: big views are encoded + gzipped once (`_Blob`, `_send`: ETag/304) and sent with
+  `PER_DEPLOY` = `s-maxage` so the CDN keeps them until the next deploy; `_CacheHeaders` (pure ASGI) adds the same
+  to deterministic GETs in `CDN_CACHEABLE`; GZip middleware for the rest (never `/api/chat` SSE). Runtime never
+  imports pandas/networkx (startup ~2.5 s, ~150 MB): path finding is a numpy CSR bidirectional BFS
+  (`store._shortest_path`).
+- Local `tsc -b` may report TS18003 "No inputs" when OneDrive keeps web/src as cloud placeholders (reparse points);
+  mark the folder "Always keep on this device". CI/Docker are unaffected.
 
 ## Web app
 - `server/` FastAPI app. `store.py` is the only data access layer (read-only DuckDB, external file access

@@ -1,0 +1,13 @@
+# Not uploaded by `vercel deploy` (a GitHub deploy only sees committed files anyway).
+.venv
+.env
+.env.*
+data
+app_data
+neo4j_import
+public
+web/node_modules
+web/dist
+web/tsconfig.tsbuildinfo
+**/__pycache__
+.pytest_cache

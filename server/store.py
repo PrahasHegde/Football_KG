@@ -6,16 +6,22 @@ Every public method opens its own cursor, so it is safe to call from FastAPI's t
 """
 from __future__ import annotations
 
+import base64
+import hashlib
+import hmac
 import math
+import os
 import random
 import re
 import secrets
+import tempfile
 import threading
 from functools import cached_property
+from pathlib import Path
 from typing import Any
 
 import duckdb
-import networkx as nx
+import numpy as np
 
 from .build_db import DB_PATH, build, needs_rebuild, normalize
 
@@ -44,10 +50,12 @@ class Store:
         self.con = duckdb.connect(
             str(DB_PATH),
             read_only=True,
-            config={"enable_external_access": False, "lock_configuration": True},
+            # spills go to the temp dir: next to the DB is read-only on serverless hosts
+            config={"enable_external_access": False, "lock_configuration": True,
+                    "temp_directory": str(Path(tempfile.gettempdir()) / "football-kg-duckdb")},
         )
         self._path_lock = threading.Lock()
-        self._path_graph: nx.Graph | None = None
+        self._path_graph: _PathGraph | None = None
 
     # ------------------------------------------------------------------ helpers
     def q(self, sql: str, params: list | tuple | None = None) -> list[dict[str, Any]]:
@@ -295,8 +303,6 @@ class Store:
                                             for x in common[:8]]}
 
     # ------------------------------------------------------------------ "guess the player" game
-    _quizzes: dict[str, str] = {}
-    _quiz_lock = threading.Lock()
     QUIZ_LEVELS = {"easy": (40, 1995), "medium": (25, 1975), "hard": (12, 1872)}  # (min goals, last goal since)
 
     def quiz_new(self, level: str = "easy") -> dict[str, Any]:
@@ -331,16 +337,10 @@ class Store:
             {"icon": "type", "label": "Initials",
              "text": " ".join(w[0] + "." for w in words) + f" ({len(words)} word{'s' if len(words) > 1 else ''})"},
         ]
-        token = secrets.token_urlsafe(9)
-        with self._quiz_lock:
-            if len(self._quizzes) > 2000:
-                self._quizzes.clear()
-            self._quizzes[token] = pid
-        return {"token": token, "level": level, "clues": clues}
+        return {"token": self._seal_quiz(pid), "level": level, "clues": clues}
 
     def quiz_guess(self, token: str, guess: str | None, reveal: bool = False) -> dict[str, Any] | None:
-        with self._quiz_lock:
-            pid = self._quizzes.get(token)
+        pid = self._open_quiz(token)
         if not pid:
             return None
         correct = guess == pid
@@ -349,9 +349,40 @@ class Store:
             n = self.node(pid)
             out["answer"] = {"id": pid, "name": n["name"] if n else pid,
                              "team": self.q("SELECT team FROM players WHERE player_id = ?", [pid])[0]["team"]}
-            with self._quiz_lock:
-                self._quizzes.pop(token, None)
         return out
+
+    # The answer travels inside the token, encrypted and signed, so any server instance can check a guess (on
+    # serverless hosts consecutive requests often reach different instances) and the browser can't read it.
+    @cached_property
+    def _quiz_key(self) -> bytes:
+        secret = os.getenv("FKG_SECRET") or os.getenv("GROQ_API_KEY") or secrets.token_hex(16)  # last: per process
+        return hashlib.sha256(b"football-kg quiz\0" + secret.encode()).digest()
+
+    def _quiz_stream(self, nonce: bytes) -> int:
+        return int.from_bytes(hashlib.blake2b(nonce, key=self._quiz_key, digest_size=4, person=b"quiz-xor").digest(), "big")
+
+    def _seal_quiz(self, pid: str) -> str:
+        """24-char token: nonce(6) + (player's rank in the players table XOR keystream)(4) + MAC(8)."""
+        rank = self.q("SELECT count(*) AS n FROM players WHERE player_id < ?", [pid])[0]["n"]
+        nonce = secrets.token_bytes(6)
+        body = nonce + (rank ^ self._quiz_stream(nonce)).to_bytes(4, "big")
+        mac = hashlib.blake2b(body, key=self._quiz_key, digest_size=8, person=b"quiz-mac").digest()
+        return base64.urlsafe_b64encode(body + mac).decode()
+
+    def _open_quiz(self, token: str) -> str | None:
+        try:
+            raw = base64.urlsafe_b64decode(token.encode())
+        except (ValueError, TypeError):
+            return None
+        if len(raw) != 18:
+            return None
+        body, mac = raw[:10], raw[10:]
+        if not hmac.compare_digest(mac, hashlib.blake2b(body, key=self._quiz_key, digest_size=8,
+                                                         person=b"quiz-mac").digest()):
+            return None
+        rank = int.from_bytes(body[6:], "big") ^ self._quiz_stream(body[:6])
+        row = self.q("SELECT player_id FROM players ORDER BY player_id LIMIT 1 OFFSET ?", [rank])
+        return row[0]["player_id"] if row else None
 
     def _detail_club(self, cid: str) -> dict[str, Any]:
         c = self.q("SELECT * FROM clubs WHERE club_id = ?", [cid])
@@ -607,6 +638,8 @@ class Store:
              "weight": p["meetings"], "virtual": True, "backbone": p["backbone"]}
             for p in pairs
         ]
+        nodes.sort(key=lambda n: n["id"])   # fixed order: identical bytes (and ETag) on every instance
+        edges.sort(key=lambda e: e["id"])
         return {"nodes": nodes, "edges": edges, "confederations": conf_out,
                 "era": {"start": max(start, 1872), "end": min(end, 2026), "min_meetings": min_meetings}}
 
@@ -682,6 +715,8 @@ class Store:
         edges = [{"id": f"{e['a']}|SHARED|{e['b']}", "source": e["a"], "target": e["b"], "type": "SHARED_PLAYERS",
                   "weight": e["shared"], "unit": "shared players", "virtual": True, "backbone": e["backbone"]}
                  for e in pairs]
+        nodes.sort(key=lambda n: n["id"])   # fixed order: identical bytes (and ETag) on every instance
+        edges.sort(key=lambda e: e["id"])
         return {"nodes": nodes, "edges": edges, "groups": self._league_groups(nodes)}
 
     def pipeline(self, nations: int = 40, clubs: int = 64, min_players: int = 3) -> dict[str, Any]:
@@ -693,7 +728,7 @@ class Store:
             SELECT p.team_id AS id, p.team AS name, t.confederation AS conf, count(DISTINCT cc.player_id) AS players,
                    (SELECT elo FROM elo_yearly e WHERE e.team_id = p.team_id ORDER BY year DESC LIMIT 1) AS elo
             FROM club_careers cc JOIN players p USING (player_id) JOIN teams t ON t.team_id = p.team_id
-            GROUP BY ALL ORDER BY players DESC LIMIT ?
+            GROUP BY ALL ORDER BY players DESC, id LIMIT ?
             """,
             [nations],
         )
@@ -705,7 +740,7 @@ class Store:
             f"""
             SELECT c.club_id AS id, c.name, c.league, count(DISTINCT cc.player_id) AS players
             FROM club_careers cc JOIN players p USING (player_id) JOIN clubs c ON c.club_id = cc.club_id
-            WHERE p.team_id IN ({tph}) GROUP BY ALL ORDER BY players DESC LIMIT ?
+            WHERE p.team_id IN ({tph}) GROUP BY ALL ORDER BY players DESC, id LIMIT ?
             """,
             tids + [clubs],
         )
@@ -716,13 +751,14 @@ class Store:
             SELECT p.team_id AS team, cc.club_id AS club, count(DISTINCT cc.player_id) AS players
             FROM club_careers cc JOIN players p USING (player_id)
             WHERE p.team_id IN ({tph}) AND cc.club_id IN ({cph}) GROUP BY ALL HAVING count(DISTINCT cc.player_id) >= ?
+            ORDER BY team, club
             """,
             tids + cids + [min_players],
         )
 
         def ring(items: list[dict[str, Any]], key, radius: float, gap: float) -> None:
             """Spread items round a circle, grouped by key, with a gap between groups."""
-            items.sort(key=lambda x: (key(x), -x["players"]))
+            items.sort(key=lambda x: (key(x), -x["players"], x["id"]))   # ids break ties: same layout every time
             groups = [k for i, k in enumerate(map(key, items)) if i == 0 or k != key(items[i - 1])]
             step = (2 * math.pi - gap * len(groups)) / max(1, len(items))
             a = -math.pi / 2
@@ -880,25 +916,37 @@ class Store:
                 "rivalries": rivalries, "central": central}
 
     # ------------------------------------------------------------------ path finding
-    def _graph_for_paths(self) -> nx.Graph:
+    def _graph_for_paths(self) -> _PathGraph:
+        """Adjacency of every Player/Team/Club/Match/Goal as integer arrays (CSR): ~10 MB and well under a second,
+        where a networkx graph took ~150 MB and ~2 s (too much for a 512 MB / 0.1 CPU host)."""
         with self._path_lock:
             if self._path_graph is None:
                 cur = self.con.cursor()
-                cur.execute(
+                excl = ",".join("?" * len(PATH_EXCLUDED))
+                ids, labels = zip(*cur.execute("SELECT id, label FROM nodes ORDER BY id").fetchall())
+                arr = cur.execute(
                     f"""
-                    SELECT e.src, e.dst FROM edges e
-                    JOIN nodes a ON a.id = e.src JOIN nodes b ON b.id = e.dst
-                    WHERE a.label NOT IN ({",".join("?" * len(PATH_EXCLUDED))})
-                      AND b.label NOT IN ({",".join("?" * len(PATH_EXCLUDED))})
+                    WITH n AS (SELECT id, label, CAST(row_number() OVER (ORDER BY id) - 1 AS INTEGER) AS i
+                               FROM nodes)
+                    SELECT a.i AS u, b.i AS v FROM edges e
+                    JOIN n a ON a.id = e.src JOIN n b ON b.id = e.dst
+                    WHERE a.label NOT IN ({excl}) AND b.label NOT IN ({excl})
                     """,
                     [*PATH_EXCLUDED, *PATH_EXCLUDED],
-                )
-                g = nx.Graph()
-                g.add_edges_from(cur.fetchall())
+                ).fetchnumpy()
                 cur.close()
-                labels = dict(self.con.cursor().execute("SELECT id, label FROM nodes").fetchall())
-                nx.set_node_attributes(g, {n: labels[n] for n in g}, "label")
-                self._path_graph = g
+                u = np.concatenate([arr["u"], arr["v"]]).astype(np.int32)   # undirected: both directions
+                v = np.concatenate([arr["v"], arr["u"]]).astype(np.int32)
+                order = np.argsort(u, kind="stable")
+                deg = np.bincount(u, minlength=len(ids))
+                self._path_graph = _PathGraph(
+                    index={n: i for i, n in enumerate(ids)},
+                    ids=ids,
+                    indptr=np.concatenate([[0], np.cumsum(deg)]).astype(np.int64),
+                    indices=v[order],
+                    has_edges=deg > 0,
+                    club_or_team=np.isin(np.array(labels, dtype=object), ["Team", "Club"]),
+                )
             return self._path_graph
 
     def find_path(self, src: str, dst: str, via_teams: bool = True) -> dict[str, Any]:
@@ -909,15 +957,17 @@ class Store:
         """
         g = self._graph_for_paths()
         for n in (src, dst):
-            if n not in g:
+            if n not in g.index or not g.has_edges[g.index[n]]:
                 return {"found": False, "reason": f"{n} is not a Player, Team, Match or Goal", "nodes": [], "edges": []}
-        view = g if via_teams else nx.subgraph_view(
-            g, filter_node=lambda n: g.nodes[n]["label"] not in ("Team", "Club") or n in (src, dst)
-        )
-        try:
-            path = nx.bidirectional_shortest_path(view, src, dst)
-        except nx.NetworkXNoPath:
+        s_i, t_i = g.index[src], g.index[dst]
+        blocked = np.zeros(len(g.ids), dtype=bool)
+        if not via_teams:
+            blocked |= g.club_or_team
+            blocked[[s_i, t_i]] = False
+        found = _shortest_path(g.indptr, g.indices, s_i, t_i, blocked)
+        if found is None:
             return {"found": False, "reason": "no connection", "nodes": [], "edges": []}
+        path = [g.ids[i] for i in found]
         sub = self.subgraph(path)
         on_path = {frozenset(p) for p in zip(path, path[1:])}
         sub["edges"] = [e for e in sub["edges"] if frozenset((e["source"], e["target"])) in on_path]
@@ -975,3 +1025,56 @@ def _edge(src: str, dst: str, type: str, side: str | None = None, goals: int | N
     if goals is not None:
         e["goals"] = goals
     return e
+
+
+# ---------------------------------------------------------------------- path finding
+class _PathGraph:
+    __slots__ = ("index", "ids", "indptr", "indices", "has_edges", "club_or_team")
+
+    def __init__(self, **kw: Any) -> None:
+        for k, v in kw.items():
+            setattr(self, k, v)
+
+
+def _shortest_path(indptr: np.ndarray, indices: np.ndarray, s: int, t: int, blocked: np.ndarray) -> list[int] | None:
+    """Bidirectional breadth-first search, one whole level at a time with numpy (no per-node Python loop).
+    Expands the smaller frontier; on the first level where the two searches meet, takes the meeting node that is
+    closest to the other end, which gives a shortest path. Ties go to the lowest node index (deterministic)."""
+    if s == t:
+        return [s]
+    n = len(indptr) - 1
+    dist = [np.full(n, -1, np.int32), np.full(n, -1, np.int32)]
+    parent = [np.full(n, -1, np.int32), np.full(n, -1, np.int32)]
+    dist[0][s] = dist[1][t] = 0
+    front = [np.array([s], np.int64), np.array([t], np.int64)]
+    level = [0, 0]
+    while len(front[0]) and len(front[1]):
+        side = 0 if len(front[0]) <= len(front[1]) else 1
+        f = front[side]
+        starts, counts = indptr[f], indptr[f + 1] - indptr[f]
+        total = int(counts.sum())
+        if total == 0:
+            return None
+        src = np.repeat(f, counts)
+        offsets = np.arange(total) - np.repeat(np.cumsum(counts) - counts, counts)
+        nb = indices[np.repeat(starts, counts) + offsets]
+        keep = (dist[side][nb] < 0) & ~blocked[nb]
+        nb, first = np.unique(nb[keep], return_index=True)
+        src = src[keep][first]
+        level[side] += 1
+        dist[side][nb] = level[side]
+        parent[side][nb] = src
+        meet = nb[dist[1 - side][nb] >= 0]
+        if len(meet):
+            m = int(meet[np.argmin(dist[1 - side][meet])])
+            left, node = [], m
+            while node != s:
+                left.append(node)
+                node = int(parent[0][node])
+            right, node = [], m
+            while node != t:
+                node = int(parent[1][node])
+                right.append(node)
+            return [s, *reversed(left), *right]
+        front[side] = nb
+    return None

@@ -49,6 +49,9 @@ export function ChatPanel({ meta, onGraph, onEntity }: Props) {
   const [input, setInput] = useState("");
   const [busy, setBusy] = useState(false);
   const conversation = useRef<string | null>(null);
+  /** The server's compacted copy of this conversation, sent back with each question: on serverless hosting the
+   *  next question may reach a server instance that has never seen this conversation. */
+  const history = useRef<unknown[] | null>(null);
   const abort = useRef<AbortController | null>(null);
   const scroller = useRef<HTMLDivElement>(null);
   const stick = useRef(true);
@@ -116,13 +119,20 @@ export function ChatPanel({ meta, onGraph, onEntity }: Props) {
         case "error":
           update(aid, (m) => ({ ...m, error: e.message }));
           break;
+        case "history":
+          history.current = e.messages;
+          break;
         case "done":
           break;
       }
     };
 
     try {
-      await streamChat({ message: q, conversation_id: conversation.current }, onEvent, ctrl.signal);
+      await streamChat(
+        { message: q, conversation_id: conversation.current, history: history.current },
+        onEvent,
+        ctrl.signal,
+      );
     } catch (err) {
       if (!ctrl.signal.aborted) update(aid, (m) => ({ ...m, error: String((err as Error).message ?? err) }));
     } finally {
@@ -136,6 +146,7 @@ export function ChatPanel({ meta, onGraph, onEntity }: Props) {
     abort.current?.abort();
     if (conversation.current) api.resetChat(conversation.current);
     conversation.current = null;
+    history.current = null;
     setMessages([]);
   };
 

@@ -58,7 +58,7 @@ export const api = {
 
 /** POST a question and invoke `onEvent` for every server-sent event until the stream ends. */
 export async function streamChat(
-  body: { message: string; conversation_id: string | null },
+  body: { message: string; conversation_id: string | null; history?: unknown[] | null },
   onEvent: (e: AgentEvent) => void,
   signal: AbortSignal,
 ): Promise<void> {

@@ -8,6 +8,9 @@ Event stream (each item is a dict sent to the browser as one SSE message):
   {"type": "tool_result", "id", "ok", "summary", "result"?}
   {"type": "graph", "nodes", "edges", "caption", "focus"?}   draw this on the canvas
   {"type": "done", "usage": {...}}
+  {"type": "history", "messages": [...]}               the conversation so far (compacted), sent after "done":
+                                                     the client returns it with its next question, so any server
+                                                     instance can continue the conversation (serverless hosts)
   {"type": "error", "message": str}
 
 Configuration (.env):
@@ -262,19 +265,25 @@ class Agent:
         raise InvalidToolInput(f"Unknown tool {name}")
 
     # ------------------------------------------------------------------ conversation
-    def chat(self, conversation_id: str | None, message: str) -> Iterator[dict[str, Any]]:
+    def chat(self, conversation_id: str | None, message: str,
+             client_history: list[dict[str, Any]] | None = None) -> Iterator[dict[str, Any]]:
         cid = conversation_id or uuid.uuid4().hex
         lock = self._locks.setdefault(cid, threading.Lock())
         if not lock.acquire(blocking=False):
             yield {"type": "error", "message": "This conversation is still answering the previous question."}
             return
-        history = self.conversations.setdefault(cid, [])
+        if cid not in self.conversations:
+            if len(self.conversations) > 500:   # bounded: the client keeps the real copy
+                self.conversations.clear()
+            self.conversations[cid] = clean_history(client_history)
+        history = self.conversations[cid]
         checkpoint = len(history)
         try:
             yield {"type": "conversation", "id": cid}
             history.append({"role": "user", "content": message})
             yield from self._loop(history)
             _compact_turn(history, checkpoint)
+            yield {"type": "history", "messages": history}
         except Exception as e:  # noqa: BLE001 - keep history consistent, report a readable message
             del history[checkpoint:]
             yield {"type": "error", "message": _friendly_error(e)}
@@ -387,6 +396,29 @@ class Agent:
 
 class MissingKey(Exception):
     pass
+
+
+HISTORY_MAX_MESSAGES = 120
+HISTORY_MAX_CHARS = 120_000
+_HISTORY_KEYS = {"user": {"role", "content"}, "assistant": {"role", "content", "tool_calls"},
+                 "tool": {"role", "content", "tool_call_id"}}
+
+
+def clean_history(messages: list[dict[str, Any]] | None) -> list[dict[str, Any]]:
+    """A client-supplied history, reduced to well-formed messages. Only ever replayed to the same client's own
+    conversation, so a doctored history can't affect anyone else; this just keeps it valid and bounded."""
+    out: list[dict[str, Any]] = []
+    for m in (messages or [])[-HISTORY_MAX_MESSAGES:]:
+        keys = _HISTORY_KEYS.get(m.get("role")) if isinstance(m, dict) else None
+        if not keys or not (isinstance(m.get("content"), str) or m.get("tool_calls")):
+            continue
+        out.append({k: v for k, v in m.items() if k in keys})
+    while out and len(json.dumps(out, default=str)) > HISTORY_MAX_CHARS:
+        out = out[1:]
+    # a tool result is only valid right after the assistant message that called it: start at a user turn
+    while out and out[0]["role"] != "user":
+        out = out[1:]
+    return out
 
 
 def _compact_turn(history: list[dict[str, Any]], start: int) -> None:

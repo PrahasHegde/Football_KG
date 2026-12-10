@@ -18,7 +18,6 @@ import unicodedata
 from pathlib import Path
 
 import duckdb
-import pandas as pd
 
 ROOT = Path(__file__).resolve().parent.parent
 GRAPH_PATH = ROOT / "football_kg.gpickle"
@@ -32,10 +31,14 @@ def normalize(s: str) -> str:
 
 
 def needs_rebuild() -> bool:
-    return not DB_PATH.exists() or DB_PATH.stat().st_mtime < GRAPH_PATH.stat().st_mtime
+    if not DB_PATH.exists():
+        return True
+    # deployments ship the built DB without the 30 MB graph it came from
+    return GRAPH_PATH.exists() and DB_PATH.stat().st_mtime < GRAPH_PATH.stat().st_mtime
 
 
 def build(graph_path: Path = GRAPH_PATH, db_path: Path = DB_PATH) -> None:
+    import pandas as pd  # build-time only: importing it costs the server ~3 s of startup
     t0 = time.time()
     if not graph_path.exists():
         sys.exit(f"{graph_path} not found - run `python src/build_kg.py` first.")
@@ -379,6 +382,7 @@ def add_elo(con: duckdb.DuckDBPyConnection) -> None:
     Adds pre-match ratings, the favourite's win expectancy and an upset flag to `matches`,
     plus `elo_history` (rating after each match) and `elo_yearly` (year-end rating and rank).
     """
+    import pandas as pd
     df = con.execute(
         "SELECT match_id, date, home_team_id, away_team_id, home_score, away_score, tournament, neutral "
         "FROM matches ORDER BY date, CAST(substr(match_id, 2) AS INTEGER)"

@@ -1,0 +1,16 @@
+.git
+.github
+.venv
+.env
+.pytest_cache
+**/__pycache__
+app_data
+data
+neo4j_import
+web/node_modules
+web/dist
+web/tsconfig.tsbuildinfo
+tests
+src
+scripts
+.gcloudignore
