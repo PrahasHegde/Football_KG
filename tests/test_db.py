@@ -13,7 +13,16 @@ TABLES = ["nodes", "edges", "matches", "goals", "players", "teams", "tournaments
           "elo_history", "elo_yearly", "clubs", "club_careers", "club_seasons"]
 
 # Known faults in the SOURCE dataset (data/ is never edited); anything beyond these is a regression.
-KNOWN_OVER_SCORE = {("M1811", "T:romania")}  # Switzerland 2-0 Romania (1933) lists two Romanian goals
+# (date, home, away, team credited with too many goals). Keyed by teams and date, not match id: ids are row numbers
+# in results.csv and shift when upstream inserts rows.
+KNOWN_OVER_SCORE = {
+    ("1933-10-29", "Switzerland", "Romania", "Romania"),   # 2-0 in results.csv, two Romanian scorers listed
+    # Upstream update of 2026-11-23: awarded results (official score) with the goals of the match as played
+    ("1973-02-10", "Nigeria", "Ghana", "Ghana"),          # recorded 0-2, three Ghana scorers listed
+    ("1973-02-10", "Nigeria", "Ghana", "Nigeria"),        # ...and two Nigeria scorers
+    ("2013-09-07", "Angola", "Liberia", "Angola"),        # recorded 3-0, four Angola scorers listed
+    ("2013-09-07", "Angola", "Liberia", "Liberia"),       # ...and one Liberia scorer
+}
 
 
 def one(store, sql: str, params=None):
@@ -28,11 +37,12 @@ def test_table_exists_and_is_not_empty(store, table):
 def test_imported_goals_never_exceed_the_score(store):
     """Dataset + Wikipedia goals credited to a team in a match never exceed what the team scored."""
     rows = store.q("""
-        SELECT g.match_id, g.team_id FROM (SELECT match_id, team_id, count(*) AS n FROM goals GROUP BY ALL) g
-        JOIN matches m USING (match_id)
+        SELECT CAST(m.date AS VARCHAR) AS date, m.home_team, m.away_team, t.name AS team
+        FROM (SELECT match_id, team_id, count(*) AS n FROM goals GROUP BY ALL) g
+        JOIN matches m USING (match_id) JOIN teams t ON t.team_id = g.team_id
         WHERE g.n > CASE WHEN g.team_id = m.home_team_id THEN m.home_score ELSE m.away_score END
     """)
-    assert {(r["match_id"], r["team_id"]) for r in rows} <= KNOWN_OVER_SCORE
+    assert {(r["date"], r["home_team"], r["away_team"], r["team"]) for r in rows} <= KNOWN_OVER_SCORE
 
 
 def test_goals_belong_to_a_team_in_the_match(store):
