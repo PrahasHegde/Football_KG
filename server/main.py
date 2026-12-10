@@ -349,9 +349,9 @@ def reset_chat(conversation_id: str) -> dict:
 
 
 # ---------------------------------------------------------------- built frontend
-# Local/Docker: the Vite build. Vercel: the CDN serves public/ (copied there by scripts/vercel_build.py) before
-# the function is asked, so this is only the fallback for "/" and unknown paths.
-DIST = ROOT / "web" / "dist" if (ROOT / "web" / "dist").exists() else ROOT / "public"
+# Local/Docker: the API also serves the built UI. On Vercel the UI is its own service ("web" in vercel.json)
+# and only /api/* reaches this app.
+DIST = ROOT / "web" / "dist"
 if DIST.exists():
     _assets: dict[str, _Blob] = {}
     # explicit: on Windows, mimetypes reads the registry and may call .js "text/plain"

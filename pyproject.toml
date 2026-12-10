@@ -1,4 +1,5 @@
-# Deployment metadata for Vercel (see DEPLOY.md). Local development still uses requirements*.txt.
+# Vercel "app" service (vercel.json): the FastAPI backend. The UI is the separate "web" service (web/, Vite).
+# Local development still uses requirements*.txt.
 [project]
 name = "football-kg"
 version = "1.0.0"
@@ -19,4 +20,4 @@ dependencies = [
 entrypoint = "server.main:app"
 
 [tool.vercel.scripts]
-build = "python scripts/vercel_build.py"
+build = "python -m server.build_db"   # app_data/football.duckdb, so the function only opens a file

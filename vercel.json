@@ -1,9 +1,24 @@
 {
   "$schema": "https://openapi.vercel.sh/vercel.json",
-  "functions": {
-    "server/main.py": {
-      "maxDuration": 300,
-      "excludeFiles": "{football_kg.gpickle,data/**,data_extra/**,web/**,tests/**,src/**,scripts/**,neo4j_import/**,app_data/img/**,app_data/media.sqlite,app_data/transfermarkt/**,app_data/statsbomb/**,app_data/wiki_goal_lists/**,public/assets/**,DEVELOPER_GUIDE.md,Dockerfile,render.yaml}"
+  "services": {
+    "app": {
+      "root": ".",
+      "framework": "fastapi",
+      "entrypoint": "server.main:app",
+      "functions": {
+        "server/main.py": {
+          "maxDuration": 300,
+          "excludeFiles": "{football_kg.gpickle,data/**,data_extra/**,web/**,tests/**,src/**,scripts/**,neo4j_import/**,app_data/img/**,app_data/media.sqlite,app_data/transfermarkt/**,app_data/statsbomb/**,app_data/wiki_goal_lists/**,DEVELOPER_GUIDE.md,Dockerfile,render.yaml}"
+        }
+      }
+    },
+    "web": {
+      "root": "web",
+      "framework": "vite"
     }
-  }
+  },
+  "rewrites": [
+    { "source": "/api/(.*)", "destination": { "service": "app" } },
+    { "source": "/(.*)", "destination": { "service": "web" } }
+  ]
 }

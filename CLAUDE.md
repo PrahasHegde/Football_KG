@@ -21,12 +21,14 @@ https://github.com/martj42/international_results.
 - When adding a feature, add tests (see DEVELOPER_GUIDE §11½). New edge types/labels must be added to
   `SCHEMA`/`ID_PATTERN` in tests/test_graph.py; source-data faults go in the known lists in tests/test_db.py.
 - `FKG_OFFLINE=1` disables every Wikimedia call (tests/CI set it).
-- Deploy (DEPLOY.md): **Vercel** is primary: `pyproject.toml` (`[tool.vercel] entrypoint = "server.main:app"`,
-  build = `scripts/vercel_build.py`: vite build -> `public/` (CDN) + build the DuckDB), `vercel.json` (maxDuration
-  300, `excludeFiles` keeps build inputs out of the function), `.vercelignore`. Also `Dockerfile` + `render.yaml`
-  (Render free) and Cloud Run. The DB is always built at build time (peaks ~630 MB RAM), never at startup;
-  `needs_rebuild` is False when the gpickle isn't shipped. Fresh instances start from `deploy/media_seed.sqlite`
-  (committed snapshot of the media cache: metadata/URLs only, no images; refresh: `python scripts/snapshot_media.py`).
+- Deploy (DEPLOY.md): **Vercel services** is primary. `vercel.json` `services`: `web` (root web/, Vite, static) gets
+  every path except `/api/*`, which goes to `app` (root ., FastAPI `server.main:app`; receives the full `/api/...`
+  path; `functions` with maxDuration 300 + `excludeFiles` live inside the service). No bindings: only the browser
+  calls the API. `app` builds the DuckDB via `[tool.vercel.scripts] build` in pyproject.toml. Also `Dockerfile` +
+  `render.yaml` (Render free) and Cloud Run. The DB is always built at build time (peaks ~630 MB RAM), never at
+  startup; `needs_rebuild` is False when the gpickle isn't shipped. Fresh instances start from
+  `deploy/media_seed.sqlite` (committed snapshot of the media cache: metadata/URLs only, no images; refresh:
+  `python scripts/snapshot_media.py`).
 - Serverless rules (Vercel runs many short-lived, frozen-between-requests instances): no state in process memory
   that a later request needs. Quiz tokens are encrypted + MAC'd (`Store._seal_quiz`, key from `FKG_SECRET`, else
   `GROQ_API_KEY`, else per process); chat history round-trips via the `history` SSE event and `ChatRequest.history`
